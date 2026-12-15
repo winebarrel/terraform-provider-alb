@@ -5,6 +5,10 @@
 [![codecov](https://codecov.io/gh/winebarrel/terraform-provider-alb/graph/badge.svg)](https://codecov.io/gh/winebarrel/terraform-provider-alb)
 [![AI Generated](https://img.shields.io/badge/AI%20Generated-Claude-orange?logo=anthropic)](https://claude.com/claude-code)
 
+> [!NOTE]
+> This provider is a stopgap until [hashicorp/terraform-provider-aws#50351](https://github.com/hashicorp/terraform-provider-aws/pull/50351) is merged.
+> Once it is released, use `aws_lb_listener_rule` of the AWS provider instead.
+
 Terraform provider for Application Load Balancer listener rules with OIDC authentication,
 without storing the client secret in the Terraform state.
 
