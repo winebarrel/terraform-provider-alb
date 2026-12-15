@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/winebarrel/terraform-provider-alb/actions/workflows/ci.yml/badge.svg)](https://github.com/winebarrel/terraform-provider-alb/actions/workflows/ci.yml)
 [![terraform docs](https://img.shields.io/badge/terraform-docs-%35835CC?logo=terraform)](https://registry.terraform.io/providers/winebarrel/alb/latest/docs)
+[![codecov](https://codecov.io/gh/winebarrel/terraform-provider-alb/graph/badge.svg)](https://codecov.io/gh/winebarrel/terraform-provider-alb)
 [![AI Generated](https://img.shields.io/badge/AI%20Generated-Claude-orange?logo=anthropic)](https://claude.com/claude-code)
 
 Terraform provider for Application Load Balancer listener rules with OIDC authentication,
