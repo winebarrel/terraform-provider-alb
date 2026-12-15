@@ -32,3 +32,9 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+/terraform-provider-alb
+/dev.tfrc
+/*.tf
+*.tfstate
+*.tfstate.*
