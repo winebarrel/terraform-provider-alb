@@ -4,10 +4,11 @@
     "config:recommended",
     ":disableDependencyDashboard"
   ],
+  "automerge": true,
   "postUpdateOptions": [
     "gomodTidy"
   ],
   "vulnerabilityAlerts": {
-    "enabled": true
+    "enabled": false
   }
 }
