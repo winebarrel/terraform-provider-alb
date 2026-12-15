@@ -106,6 +106,22 @@ if `client_secret_wo_version` is set.
 
 Old state versions still contain the client secret. Rotate it after migrating.
 
+## Verifying releases
+
+`terraform init` gets both the packages and the key that signs them through the Terraform Registry.
+To check a package without relying on the registry, use the hashes published in the GitHub release.
+Each release since v0.1.1 has a `terraform-provider-alb_<version>.terraform.lock.hcl` file with the
+`h1:` and `zh:` hashes for all platforms:
+
+```sh
+gh release download v0.1.1 -R winebarrel/terraform-provider-alb -p '*.terraform.lock.hcl'
+gh attestation verify terraform-provider-alb_0.1.1.terraform.lock.hcl -R winebarrel/terraform-provider-alb
+```
+
+Add its `provider` block to `.terraform.lock.hcl` before running `terraform init`. Terraform then
+refuses a package that does not match. The attestation shows that the file was built by the release
+workflow of this repository. The zip files and `SHA256SUMS` have attestations too.
+
 ## Run locally for development
 
 ```sh
