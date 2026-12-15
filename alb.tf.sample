@@ -1,0 +1,53 @@
+terraform {
+  required_providers {
+    alb = {
+      source = "winebarrel/alb"
+    }
+  }
+}
+
+provider "alb" {
+  region = "ap-northeast-1"
+}
+
+variable "listener_arn" {
+  type = string
+}
+
+variable "target_group_arn" {
+  type = string
+}
+
+variable "client_secret" {
+  type      = string
+  ephemeral = true
+}
+
+resource "alb_listener_rule" "app" {
+  listener_arn = var.listener_arn
+
+  condition {
+    source_ip {
+      values = ["203.0.113.0/24"]
+    }
+  }
+
+  action {
+    type = "authenticate-oidc"
+
+    authenticate_oidc {
+      issuer                   = "https://idp.example.com"
+      authorization_endpoint   = "https://idp.example.com/authorize"
+      token_endpoint           = "https://idp.example.com/token"
+      user_info_endpoint       = "https://idp.example.com/userinfo"
+      client_id                = "my-client-id"
+      client_secret_wo         = var.client_secret
+      client_secret_wo_version = 1
+    }
+  }
+
+  action {
+    type             = "forward"
+    target_group_arn = var.target_group_arn
+  }
+}
