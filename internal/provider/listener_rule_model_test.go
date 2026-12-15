@@ -90,3 +90,32 @@ func TestFlattenAuthenticateOIDCConfig_keepsVersionDropsSecret(t *testing.T) {
 	assert.Equal(t, int64(604800), m.SessionTimeout.ValueInt64())
 	assert.Equal(t, "authenticate", m.OnUnauthenticatedRequest.ValueString())
 }
+
+// Both TargetGroupArn and ForwardConfig are optional in the API response. A
+// rule with one target group reads the same whichever of them is returned.
+func TestFlattenAction_singleTargetGroup(t *testing.T) {
+	responses := map[string]awstypes.Action{
+		"target group ARN only": {
+			Type: awstypes.ActionTypeEnumForward, TargetGroupArn: aws.String("tg"),
+		},
+		"forward config only": {
+			Type: awstypes.ActionTypeEnumForward,
+			ForwardConfig: &awstypes.ForwardActionConfig{
+				TargetGroups: []awstypes.TargetGroupTuple{{TargetGroupArn: aws.String("tg")}},
+			},
+		},
+	}
+
+	for name, a := range responses {
+		t.Run(name, func(t *testing.T) {
+			m := flattenAction(a, &actionModel{TargetGroupARN: types.StringValue("tg")})
+			assert.Equal(t, "tg", m.TargetGroupARN.ValueString())
+			assert.Empty(t, m.Forward)
+
+			m = flattenAction(a, &actionModel{Forward: []forwardModel{{}}})
+			assert.True(t, m.TargetGroupARN.IsNull())
+			require.Len(t, m.Forward, 1)
+			assert.Equal(t, []targetGroupModel{{ARN: types.StringValue("tg"), Weight: types.Int64Value(1)}}, m.Forward[0].TargetGroup)
+		})
+	}
+}

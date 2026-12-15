@@ -3,6 +3,7 @@ package provider
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -61,6 +62,11 @@ func checkSecretNotInState(secret string) resource.TestCheckFunc {
 
 		return nil
 	}
+}
+
+// errRegexp matches a message even where Terraform wrapped its lines.
+func errRegexp(msg string) *regexp.Regexp {
+	return regexp.MustCompile(strings.ReplaceAll(regexp.QuoteMeta(msg), " ", `[\s│]+`))
 }
 
 func checkFake(f func() error) resource.TestCheckFunc {
@@ -586,6 +592,31 @@ func TestListenerRule_disappears(t *testing.T) {
 	})
 }
 
+func targetGroups(n int) string {
+	var b strings.Builder
+
+	for i := range n {
+		fmt.Fprintf(&b, "target_group {\n arn = \"tg-%d\"\n }\n", i)
+	}
+
+	return b.String()
+}
+
+func TestListenerRule_requiredBlocksAndPriority(t *testing.T) {
+	cases := map[string]struct{ config, err string }{
+		"no action":         {config: ruleConfig(testPathCondition), err: "action must have a configuration value"},
+		"no condition":      {config: ruleConfig(testForwardAction), err: "condition must have a configuration value"},
+		"priority too low":  {config: priorityConfig("priority = 0", ""), err: "must be between 1 and 50000"},
+		"priority too high": {config: priorityConfig("priority = 50001", ""), err: "must be between 1 and 50000"},
+	}
+
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			runSteps(t, newFakeELBv2(), resource.TestStep{Config: c.config, PlanOnly: true, ExpectError: errRegexp(c.err)})
+		})
+	}
+}
+
 func TestListenerRule_validation(t *testing.T) {
 	const tg = `"arn:aws:elasticloadbalancing:ap-northeast-1:123456789012:targetgroup/app/0123456789abcdef"`
 	const oidc = `
@@ -715,6 +746,78 @@ func TestListenerRule_validation(t *testing.T) {
   }`,
 			err: "Exactly one of `values` or `regex_values`",
 		},
+		"two oidc actions": {
+			actions: oidcAction("a") + oidcAction("b") + testForwardAction,
+			err:     "at most one `authenticate-oidc` action",
+		},
+		"three actions": {
+			actions: oidcAction("a") + oidcAction("b") + testForwardAction,
+			err:     "at most 2 elements",
+		},
+		"same order": {
+			actions: strings.Replace(oidcAction("a"), "action {", "action {\n order = 2", 1) + testForwardAction,
+			err:     "must be performed before the `forward` action",
+		},
+		"oidc with target group": {
+			actions: strings.Replace(oidcAction("a"), "action {", "action {\n target_group_arn = "+strconv.Quote(testTargetGroupARN), 1) + testForwardAction,
+			err:     "can only be specified when `type` is `forward`",
+		},
+		"oidc without secret": {
+			actions: strings.Replace(oidcAction("a"), `client_secret_wo       = "a"`, "", 1) + testForwardAction,
+			err:     `The argument "client_secret_wo" is required`,
+		},
+		"invalid on_unauthenticated_request": {
+			actions: oidcAction("a", `on_unauthenticated_request = "reject"`) + testForwardAction,
+			err:     "value must be one of",
+		},
+		"too many extra params": {
+			actions: oidcAction("a", `authentication_request_extra_params = { for i in range(11) : "k${i}" => "v" }`) + testForwardAction,
+			err:     "at most 10 elements",
+		},
+		"order out of range": {
+			actions: strings.Replace(testForwardAction, "action {", "action {\n order = 50001", 1),
+			err:     "must be between 1 and 50000",
+		},
+		"too many target groups": {
+			actions: "action {\n type = \"forward\"\n forward {\n" + targetGroups(6) + "}\n }",
+			err:     "at most 5 elements",
+		},
+		"forward block without target group": {
+			actions: "action {\n type = \"forward\"\n forward {\n }\n }",
+			err:     "must have a configuration value",
+		},
+		"weight out of range": {
+			actions: "action {\n type = \"forward\"\n forward {\n target_group {\n arn = \"a\"\n weight = 1000\n }\n }\n }",
+			err:     "must be between 0 and 999",
+		},
+		"stickiness duration out of range": {
+			actions: "action {\n type = \"forward\"\n forward {\n target_group {\n arn = \"a\"\n }\n stickiness {\n duration = 604801\n }\n }\n }",
+			err:     "must be between 1 and 604800",
+		},
+		"path pattern without values": {
+			conditions: "condition {\n path_pattern {\n }\n }",
+			err:        "Exactly one of `values` or `regex_values`",
+		},
+		"http header with values and regex": {
+			conditions: "condition {\n http_header {\n http_header_name = \"X-A\"\n values = [\"a\"]\n regex_values = [\"a\"]\n }\n }",
+			err:        "Exactly one of `values` or `regex_values`",
+		},
+		"invalid http header name": {
+			conditions: "condition {\n http_header {\n http_header_name = \"X A\"\n values = [\"a\"]\n }\n }",
+			err:        "must be 1 to 40 characters",
+		},
+		"invalid http request method": {
+			conditions: "condition {\n http_request_method {\n values = [\"GET*\"]\n }\n }",
+			err:        "must be 1 to 40 characters",
+		},
+		"empty values": {
+			conditions: "condition {\n source_ip {\n values = []\n }\n }",
+			err:        "at least 1 elements",
+		},
+		"pattern too long": {
+			conditions: "condition {\n path_pattern {\n values = [\"/" + strings.Repeat("a", 128) + "\"]\n }\n }",
+			err:        "string length must be between 1 and 128",
+		},
 	}
 
 	for name, c := range cases {
@@ -755,7 +858,7 @@ resource "alb_listener_rule" "test" {
 }
 `, testListenerARN, conditions, actions),
 						PlanOnly:    true,
-						ExpectError: regexp.MustCompile(strings.ReplaceAll(regexp.QuoteMeta(c.err), " ", `\s+`)),
+						ExpectError: errRegexp(c.err),
 					},
 				},
 			})

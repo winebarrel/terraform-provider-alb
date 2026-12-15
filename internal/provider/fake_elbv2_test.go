@@ -16,6 +16,9 @@ import (
 
 const testListenerARN = "arn:aws:elasticloadbalancing:ap-northeast-1:123456789012:listener/app/test/0123456789abcdef/abcdef0123456789"
 
+// fakePageSize is the number of rules DescribeRules returns per page.
+const fakePageSize = 2
+
 type fakeRule struct {
 	rule     awstypes.Rule
 	listener string
@@ -34,18 +37,68 @@ type fakeELBv2 struct {
 	modify []*elasticloadbalancingv2.ModifyRuleInput
 	// secretSends counts the requests that carried a client secret.
 	secretSends int
+	// errs holds the errors to return from the next calls of each operation.
+	errs map[string][]error
+	// beforeCreate, when set, runs once at the start of the next CreateRule.
+	beforeCreate func()
+	// beforeDelete is the same for DeleteRule.
+	beforeDelete func()
 }
 
 var _ ELBv2API = &fakeELBv2{}
 
 func newFakeELBv2() *fakeELBv2 {
-	return &fakeELBv2{rules: map[string]*fakeRule{}}
+	return &fakeELBv2{rules: map[string]*fakeRule{}, errs: map[string][]error{}}
 }
 
 func (f *fakeELBv2) providerFactories() map[string]func() (tfprotov6.ProviderServer, error) {
 	return map[string]func() (tfprotov6.ProviderServer, error){
 		"alb": providerserver.NewProtocol6WithError(&AlbProvider{version: "test", client: f}),
 	}
+}
+
+// failNext makes the next calls of an operation return errs, one per call.
+func (f *fakeELBv2) failNext(op string, errs ...error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.errs[op] = append(f.errs[op], errs...)
+}
+
+func (f *fakeELBv2) popErr(op string) error {
+	if len(f.errs[op]) == 0 {
+		return nil
+	}
+
+	err := f.errs[op][0]
+	f.errs[op] = f.errs[op][1:]
+
+	return err
+}
+
+// changeOutside changes a rule as if someone edited it outside of Terraform.
+func (f *fakeELBv2) changeOutside(arn string, change func(*fakeRule)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	change(f.rules[arn])
+}
+
+// ruleCount returns the number of rules made with CreateRule, without those
+// added by addRule.
+func (f *fakeELBv2) ruleCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	n := 0
+
+	for arn := range f.rules {
+		if strings.Contains(arn, "/rule") {
+			n++
+		}
+	}
+
+	return n
 }
 
 func (f *fakeELBv2) secret(arn string) string {
@@ -143,6 +196,25 @@ func invalid(msg string) error {
 // client secret sent with them. existing is the secret already on the rule.
 func (f *fakeELBv2) normalizeActions(actions []awstypes.Action, existing string, create bool) ([]awstypes.Action, string, error) {
 	secret := existing
+	orders := map[int32]bool{}
+	var last awstypes.Action
+
+	for _, a := range actions {
+		if orders[aws.ToInt32(a.Order)] {
+			return nil, "", invalid("Action orders must be unique")
+		}
+
+		orders[aws.ToInt32(a.Order)] = true
+
+		if aws.ToInt32(a.Order) > aws.ToInt32(last.Order) {
+			last = a
+		}
+	}
+
+	if last.Type != awstypes.ActionTypeEnumForward {
+		return nil, "", invalid("The last action must be a routing action")
+	}
+
 	out := make([]awstypes.Action, 0, len(actions))
 
 	for _, a := range actions {
@@ -225,8 +297,17 @@ func (f *fakeELBv2) priorityInUse(listener string, priority string, except strin
 }
 
 func (f *fakeELBv2) CreateRule(ctx context.Context, params *elasticloadbalancingv2.CreateRuleInput, optFns ...func(*elasticloadbalancingv2.Options)) (*elasticloadbalancingv2.CreateRuleOutput, error) {
+	if hook := f.beforeCreate; hook != nil {
+		f.beforeCreate = nil
+		hook()
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if err := f.popErr("CreateRule"); err != nil {
+		return nil, err
+	}
 
 	if params.Priority == nil {
 		return nil, invalid("Priority is required")
@@ -273,13 +354,32 @@ func (f *fakeELBv2) DescribeRules(ctx context.Context, params *elasticloadbalanc
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if err := f.popErr("DescribeRules"); err != nil {
+		return nil, err
+	}
+
 	output := &elasticloadbalancingv2.DescribeRulesOutput{}
 
 	if params.ListenerArn != nil {
+		// Every listener has a default rule.
+		rules := []awstypes.Rule{{
+			RuleArn:   aws.String(strings.Replace(aws.ToString(params.ListenerArn), ":listener/", ":listener-rule/", 1) + "/default"),
+			Priority:  aws.String("default"),
+			IsDefault: aws.Bool(true),
+		}}
+
 		for _, arn := range f.order {
 			if r := f.rules[arn]; r.listener == aws.ToString(params.ListenerArn) {
-				output.Rules = append(output.Rules, r.rule)
+				rules = append(rules, r.rule)
 			}
+		}
+
+		start, _ := strconv.Atoi(aws.ToString(params.Marker))
+		end := min(start+fakePageSize, len(rules))
+		output.Rules = rules[start:end]
+
+		if end < len(rules) {
+			output.NextMarker = aws.String(strconv.Itoa(end))
 		}
 
 		return output, nil
@@ -301,6 +401,10 @@ func (f *fakeELBv2) DescribeRules(ctx context.Context, params *elasticloadbalanc
 func (f *fakeELBv2) ModifyRule(ctx context.Context, params *elasticloadbalancingv2.ModifyRuleInput, optFns ...func(*elasticloadbalancingv2.Options)) (*elasticloadbalancingv2.ModifyRuleOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if err := f.popErr("ModifyRule"); err != nil {
+		return nil, err
+	}
 
 	f.modify = append(f.modify, params)
 	arn := aws.ToString(params.RuleArn)
@@ -329,8 +433,17 @@ func (f *fakeELBv2) ModifyRule(ctx context.Context, params *elasticloadbalancing
 }
 
 func (f *fakeELBv2) DeleteRule(ctx context.Context, params *elasticloadbalancingv2.DeleteRuleInput, optFns ...func(*elasticloadbalancingv2.Options)) (*elasticloadbalancingv2.DeleteRuleOutput, error) {
+	if hook := f.beforeDelete; hook != nil {
+		f.beforeDelete = nil
+		hook()
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if err := f.popErr("DeleteRule"); err != nil {
+		return nil, err
+	}
 
 	arn := aws.ToString(params.RuleArn)
 
@@ -347,6 +460,10 @@ func (f *fakeELBv2) DeleteRule(ctx context.Context, params *elasticloadbalancing
 func (f *fakeELBv2) SetRulePriorities(ctx context.Context, params *elasticloadbalancingv2.SetRulePrioritiesInput, optFns ...func(*elasticloadbalancingv2.Options)) (*elasticloadbalancingv2.SetRulePrioritiesOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if err := f.popErr("SetRulePriorities"); err != nil {
+		return nil, err
+	}
 
 	output := &elasticloadbalancingv2.SetRulePrioritiesOutput{}
 
@@ -375,6 +492,10 @@ func (f *fakeELBv2) DescribeTags(ctx context.Context, params *elasticloadbalanci
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if err := f.popErr("DescribeTags"); err != nil {
+		return nil, err
+	}
+
 	output := &elasticloadbalancingv2.DescribeTagsOutput{}
 
 	for _, arn := range params.ResourceArns {
@@ -396,6 +517,10 @@ func (f *fakeELBv2) AddTags(ctx context.Context, params *elasticloadbalancingv2.
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if err := f.popErr("AddTags"); err != nil {
+		return nil, err
+	}
+
 	for _, arn := range params.ResourceArns {
 		r, ok := f.rules[arn]
 
@@ -414,6 +539,10 @@ func (f *fakeELBv2) AddTags(ctx context.Context, params *elasticloadbalancingv2.
 func (f *fakeELBv2) RemoveTags(ctx context.Context, params *elasticloadbalancingv2.RemoveTagsInput, optFns ...func(*elasticloadbalancingv2.Options)) (*elasticloadbalancingv2.RemoveTagsOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if err := f.popErr("RemoveTags"); err != nil {
+		return nil, err
+	}
 
 	for _, arn := range params.ResourceArns {
 		r, ok := f.rules[arn]

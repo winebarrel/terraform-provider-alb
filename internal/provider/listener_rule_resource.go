@@ -41,6 +41,7 @@ var (
 	_ resource.Resource                   = &ListenerRuleResource{}
 	_ resource.ResourceWithConfigure      = &ListenerRuleResource{}
 	_ resource.ResourceWithImportState    = &ListenerRuleResource{}
+	_ resource.ResourceWithModifyPlan     = &ListenerRuleResource{}
 	_ resource.ResourceWithValidateConfig = &ListenerRuleResource{}
 )
 
@@ -136,9 +137,6 @@ func (r *ListenerRuleResource) Schema(ctx context.Context, req resource.SchemaRe
 							Computed: true,
 							Description: "Order for the action. The action with the lowest value for order is performed first. " +
 								"Valid values are between `1` and `50000`. Defaults to the position in the list of actions.",
-							PlanModifiers: []planmodifier.Int64{
-								int64planmodifier.UseStateForUnknown(),
-							},
 							Validators: []validator.Int64{
 								int64validator.Between(1, 50000),
 							},
@@ -394,6 +392,34 @@ func (r *ListenerRuleResource) Configure(ctx context.Context, req resource.Confi
 	}
 
 	r.client = client
+}
+
+// ModifyPlan sets the order of the actions that do not configure one to their
+// position in the list. A schema default cannot depend on the position.
+func (r *ListenerRuleResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	// Nothing to plan on destroy.
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+
+	var actions types.List
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("action"), &actions)...)
+
+	// The number of actions is unknown with a dynamic block over an unknown value.
+	if resp.Diagnostics.HasError() || actions.IsUnknown() {
+		return
+	}
+
+	for i := range actions.Elements() {
+		orderPath := path.Root("action").AtListIndex(i).AtName("order")
+
+		var order types.Int64
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, orderPath, &order)...)
+
+		if order.IsNull() {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, orderPath, int64(i+1))...)
+		}
+	}
 }
 
 func (r *ListenerRuleResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {

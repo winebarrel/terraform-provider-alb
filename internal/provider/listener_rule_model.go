@@ -374,21 +374,35 @@ func flattenRule(rule awstypes.Rule, tags map[string]string, prior *listenerRule
 
 	m.Priority = types.Int64Value(priority)
 
-	actions := slices.Clone(rule.Actions)
-	slices.SortStableFunc(actions, func(a, b awstypes.Action) int {
-		return cmp.Compare(aws.ToInt32(a.Order), aws.ToInt32(b.Order))
-	})
-
 	var priorActions []actionModel
 
 	if prior != nil {
 		priorActions = prior.Action
 	}
 
-	for i, a := range actions {
+	// A rule has at most one action of each type, so the type identifies it.
+	priorIndex := func(a awstypes.Action) int {
+		return slices.IndexFunc(priorActions, func(p actionModel) bool {
+			return p.Type.ValueString() == string(a.Type)
+		})
+	}
+
+	actions := slices.Clone(rule.Actions)
+	// Keep the order in which the blocks are written. It can differ from the
+	// order in which the actions are performed.
+	keepPosition := !slices.ContainsFunc(actions, func(a awstypes.Action) bool { return priorIndex(a) < 0 })
+	slices.SortStableFunc(actions, func(a, b awstypes.Action) int {
+		if keepPosition {
+			return cmp.Compare(priorIndex(a), priorIndex(b))
+		}
+
+		return cmp.Compare(aws.ToInt32(a.Order), aws.ToInt32(b.Order))
+	})
+
+	for _, a := range actions {
 		var priorAction *actionModel
 
-		if i < len(priorActions) && priorActions[i].Type.ValueString() == string(a.Type) {
+		if i := priorIndex(a); i >= 0 {
 			priorAction = &priorActions[i]
 		}
 
